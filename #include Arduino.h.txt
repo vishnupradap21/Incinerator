@@ -1,0 +1,156 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "MHZ19.h"
+#include <SensirionI2CSgp41.h>
+
+// --- MH-Z19 CO2 Sensor Setup ---
+#define RX_PIN 17  // ESP32 GPIO for MH-Z19 TX
+#define TX_PIN 16  // ESP32 GPIO for MH-Z19 RX
+#define MHZ19_BAUDRATE 9600
+
+MHZ19 myMHZ19;
+HardwareSerial mySerial(2);
+
+// --- ME2-CO Analog Sensor Setup ---
+const int analogPin = 34;
+const float vRef = 3.3;
+const int adcMax = 4095;
+const float vZero = 0.4;
+const float vSpan = 1.6;
+const float ppmMax = 1000.0;
+
+// --- SGP41 VOC/NOx Sensor Setup ---
+SensirionI2CSgp41 sgp41;
+
+// --- Signal Control Pin ---
+const int signalPin = 26;
+unsigned long signalStartTime = 0;
+int signalStateIndex = 0;
+bool signalOn = false;
+
+unsigned long sensorTimer = 0;
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Setup CO2 sensor
+  mySerial.begin(MHZ19_BAUDRATE, SERIAL_8N1, RX_PIN, TX_PIN);
+  myMHZ19.begin(mySerial);
+  myMHZ19.autoCalibration(false);
+  Serial.println("MH-Z19C initialized.");
+
+  // Setup ME2-CO analog sensor
+  pinMode(analogPin, INPUT);
+
+  // Setup SGP41 sensor
+  Wire.begin(21, 22);
+  sgp41.begin(Wire);
+  delay(100);
+  uint16_t serialNumber[3];
+  uint16_t error = sgp41.getSerialNumber(serialNumber);
+  if (error) {
+    Serial.print("SGP41 serial number error: ");
+    Serial.println(error);
+  } else {
+    Serial.print("SGP41 Serial: ");
+    Serial.print(serialNumber[0]); Serial.print("-");
+    Serial.print(serialNumber[1]); Serial.print("-");
+    Serial.println(serialNumber[2]);
+  }
+
+  // Setup signal pin
+  pinMode(signalPin, OUTPUT);
+  digitalWrite(signalPin, HIGH);
+  signalOn = true;
+  signalStartTime = millis();
+  Serial.println("Signal Pin: ON (Starting)");
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // --- Sensor Readings every 2 seconds ---
+  if (now - sensorTimer >= 2000) {
+    // ME2-CO
+    int rawADC = analogRead(analogPin);
+    float voltage = (rawADC / (float)adcMax) * vRef;
+    float ppm = (voltage - vZero) * (ppmMax / vSpan);
+    if (ppm < 0) ppm = 0;
+    Serial.print("ME2-CO -> Raw ADC: "); Serial.print(rawADC);
+    Serial.print(" | Voltage: "); Serial.print(voltage, 3);
+    Serial.print(" V | CO: "); Serial.print(ppm, 1); Serial.println(" ppm");
+
+    // SGP41
+    uint16_t voc_raw = 0;
+    uint16_t nox_raw = 0;
+    uint16_t temperatureTicks = 0x6666;  // 25C
+    uint16_t humidityTicks = 0x8000;     // 50%
+    uint16_t error = sgp41.measureRawSignals(humidityTicks, temperatureTicks, voc_raw, nox_raw);
+    if (error) {
+      Serial.print("SGP41 error: "); Serial.println(error);
+    } else {
+      Serial.print("SGP41 -> VOC Raw: "); Serial.print(voc_raw);
+      Serial.print(" | NOx Raw: "); Serial.println(nox_raw);
+    }
+
+    // MH-Z19
+    int CO2 = myMHZ19.getCO2();
+    int8_t temp = myMHZ19.getTemperature();
+    Serial.print("MH-Z19C -> CO2: "); Serial.print(CO2); Serial.print(" ppm | Temp: "); Serial.print(temp); Serial.println(" C");
+
+    sensorTimer = now;
+  }
+
+  // --- Signal Control Logic ---
+  unsigned long elapsed = (now - signalStartTime) / 1000;
+  switch (signalStateIndex) {
+    case 0: // ON for 2 mins
+      if (elapsed >= 120) {
+        digitalWrite(signalPin, LOW);
+        Serial.println("Signal Pin: OFF");
+        signalOn = false;
+        signalStateIndex = 1;
+        signalStartTime = now;
+      }
+      break;
+    case 1: // OFF for 6 mins
+      if (elapsed >= 360) {
+        digitalWrite(signalPin, HIGH);
+        Serial.println("Signal Pin: ON");
+        signalOn = true;
+        signalStateIndex = 2;
+        signalStartTime = now;
+      }
+      break;
+    case 2: // ON for 2 mins
+      if (elapsed >= 120) {
+        digitalWrite(signalPin, LOW);
+        Serial.println("Signal Pin: OFF");
+        signalOn = false;
+        signalStateIndex = 3;
+        signalStartTime = now;
+      }
+      break;
+    case 3: // OFF for 6 mins
+      if (elapsed >= 360) {
+        digitalWrite(signalPin, HIGH);
+        Serial.println("Signal Pin: ON");
+        signalOn = true;
+        signalStateIndex = 4;
+        signalStartTime = now;
+      }
+      break;
+    case 4: // ON for 2 mins
+      if (elapsed >= 120) {
+        digitalWrite(signalPin, LOW);
+        Serial.println("Signal Pin: OFF (Final)");
+        signalOn = false;
+        signalStateIndex = 5;
+      }
+      break;
+    case 5:
+      // Final OFF state
+      break;
+  }
+}
